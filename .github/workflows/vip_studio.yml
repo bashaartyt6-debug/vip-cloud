@@ -1,0 +1,248 @@
+name: USA VIP Studio LIVE
+on:
+  workflow_dispatch:
+
+jobs:
+  vip-studio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - name: Setup Cloud Engine (Colab-Mirror Root + FFmpeg + Cloudflared)
+        run: |
+          sudo mkdir -p /content /usr/local/share/fonts && sudo chmod 777 /content
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fontconfig fonts-dejavu-core fonts-liberation libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 libsndfile1 curl wget unzip python3-venv
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+          sudo install -m 755 /tmp/cloudflared /usr/local/bin/cloudflared
+          sudo python3 -m venv --system-site-packages /opt/vipenv
+          sudo /opt/vipenv/bin/pip install -q --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch torchvision torchaudio
+          sudo /opt/vipenv/bin/pip install -q --no-cache-dir google-api-python-client google-auth google-auth-httplib2 google-auth-oauthlib pillow numpy scipy pandas matplotlib scikit-image imageio imageio-ffmpeg psutil tqdm pydub soundfile fonttools requests flask flask-cors beautifulsoup4 lxml pyyaml python-dateutil pytz nest_asyncio ipython opencv-python-headless faster-whisper easyocr
+          sudo /opt/vipenv/bin/pip install -q --no-cache-dir mediapipe || true
+
+      - name: Launch USA VIP Studio Live Site (Root + Auto-Stop)
+        env:
+          PYTHONUNBUFFERED: "1"
+          KEY_5TB: ${{ secrets.KEY_5TB }}
+          STUDIO_FOLDER_ID: 1FL6QmCB70Njr9EwvsobNMmZ2KZ4V4oGd
+        run: |
+          cd /content
+          sudo env "HOME=/root" "PYTHONUNBUFFERED=1" "KEY_5TB=${KEY_5TB}" "STUDIO_FOLDER_ID=${STUDIO_FOLDER_ID}" "PATH=/opt/vipenv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" /opt/vipenv/bin/python3 -u - << 'EOF'
+          import os, re, sys, time, json, base64, socket, types, zipfile, logging, threading, subprocess
+          import importlib.machinery, psutil, google
+          import IPython.display as _ipd
+          from google.oauth2.credentials import Credentials
+          from google.auth.transport.requests import Request
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaIoBaseDownload
+
+          assert os.geteuid() == 0, "❌ Root mode active nahi hua!"
+          os.chdir('/content')
+          os.makedirs('/usr/local/share/fonts', exist_ok=True)
+
+          logging.getLogger('google_auth_httplib2').setLevel(logging.ERROR)
+          logging.getLogger('googleapiclient.discovery_cache').setLevel(logging.ERROR)
+
+          class _ColabStub(types.ModuleType):
+              def __init__(self, name, is_pkg=False):
+                  super().__init__(name)
+                  self.__file__ = f"/tmp/{name.replace('.', '_')}.py"
+                  self.__spec__ = importlib.machinery.ModuleSpec(name, None, is_package=is_pkg)
+                  if is_pkg:
+                      self.__path__ = []
+              def __getattr__(self, name):
+                  if name.startswith('__') and name.endswith('__'):
+                      raise AttributeError(name)
+                  return lambda *a, **kw: None
+
+          _colab = _ColabStub('google.colab', is_pkg=True)
+          for _sub in ('drive', 'files', 'userdata', 'output', 'auth', 'patches', 'widgets', 'runtime'):
+              _sm = _ColabStub(f'google.colab.{_sub}')
+              if _sub == 'userdata':
+                  _sm.get = lambda k, d=None: os.environ.get(k, d)
+              setattr(_colab, _sub, _sm)
+              sys.modules[f'google.colab.{_sub}'] = _sm
+          setattr(google, 'colab', _colab)
+          sys.modules['google.colab'] = _colab
+
+          KEY_5TB = os.environ.get("KEY_5TB", "").strip()
+          STUDIO_FOLDER_ID = os.environ.get("STUDIO_FOLDER_ID", "").strip()
+          if not KEY_5TB:
+              raise RuntimeError("❌ KEY_5TB secret missing!")
+
+          def _listen_ports():
+              pts = set()
+              for pth in ('/proc/net/tcp', '/proc/net/tcp6'):
+                  try:
+                      with open(pth, 'r') as f:
+                          for ln in list(f)[1:]:
+                              ps = ln.split()
+                              if len(ps) >= 4 and ps[3] == '0A':
+                                  pts.add(int(ps[1].split(':')[1], 16))
+                  except Exception:
+                      pass
+              return pts
+
+          def _is_http_port(port):
+              try:
+                  s = socket.create_connection(("127.0.0.1", port), timeout=1.5)
+                  s.sendall(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
+                  head = s.recv(64)
+                  s.close()
+                  return head.startswith(b"HTTP/")
+              except Exception:
+                  return False
+
+          _PRE_PORTS = _listen_ports()
+          _CF_LINK = [None]
+
+          def _echo_urls(txt):
+              if isinstance(txt, str):
+                  for _u in re.findall(r'https?://[^\s"\'<>]+', txt):
+                      if 'trycloudflare.com' in _u:
+                          _CF_LINK[0] = _u
+                          print(f"\n🚀 ===> WITHOUT-VPN VIP STUDIO LINK: {_u} <===\n", flush=True)
+
+          _orig_html = _ipd.HTML
+          def _wrap_html(data=None, *a, **kw):
+              _echo_urls(data)
+              return _orig_html(data, *a, **kw)
+          _ipd.HTML = _wrap_html
+
+          _orig_disp = _ipd.display
+          def _wrap_disp(*objs, **kw):
+              for _o in objs:
+                  _echo_urls(getattr(_o, 'data', None) or str(_o))
+              return _orig_disp(*objs, **kw)
+          _ipd.display = _wrap_disp
+
+          def _cf_watchdog():
+              time.sleep(15)
+              target_port = None
+              while target_port is None:
+                  if _CF_LINK[0]:
+                      return
+                  cands = list((_listen_ports() - _PRE_PORTS)) + [5000, 7860, 8000, 8080, 8888, 5050, 8501]
+                  seen = set()
+                  for p in cands:
+                      if p in seen or p < 1024:
+                          continue
+                      seen.add(p)
+                      if _is_http_port(p):
+                          target_port = p
+                          break
+                  if target_port is None:
+                      time.sleep(3)
+              time.sleep(5)
+              if _CF_LINK[0]:
+                  return
+              while True:
+                  proc = subprocess.Popen(
+                      ["cloudflared", "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", f"http://127.0.0.1:{target_port}"],
+                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+                  )
+                  for line in proc.stdout:
+                      m = re.search(r'https://[a-zA-Z0-9-]+\.trycloudflare\.com', line)
+                      if m:
+                          _CF_LINK[0] = m.group(0)
+                          print(f"\n🚀 ===> WITHOUT-VPN VIP STUDIO LINK (PORT {target_port}): {m.group(0)} <===\n", flush=True)
+                  time.sleep(4)
+
+          def _auto_stop_watchdog():
+              started = False
+              idle_sec = 0
+              start_ts = time.time()
+              max_end = start_ts + (350 * 60)
+              while time.time() < max_end:
+                  time.sleep(30)
+                  ff_busy = False
+                  for pr in psutil.process_iter(['name']):
+                      try:
+                          nm = (pr.info.get('name') or '').lower()
+                          if 'ffmpeg' in nm or 'ffprobe' in nm:
+                              ff_busy = True
+                              break
+                      except Exception:
+                          pass
+                  cpu = psutil.cpu_percent(interval=1.0)
+                  if ff_busy:
+                      if not started:
+                          print("🟢 [AUTO-STOP] Order Active Detected — Monitoring until completion...", flush=True)
+                      started = True
+                      idle_sec = 0
+                  elif started:
+                      if cpu >= 18.0:
+                          idle_sec = 0
+                      else:
+                          idle_sec += 31
+                          if idle_sec >= 480:
+                              print("\n✅ [AUTO-STOP] Batch Complete & Idle 8m — Shutting down cleanly!", flush=True)
+                              os._exit(0)
+                  else:
+                      if time.time() - start_ts >= 1800:
+                          print("\n⏱️ [AUTO-STOP] 30 min tak koi Order start nahi hua — Auto-closing!", flush=True)
+                          os._exit(0)
+              print("\n⏱️ [AUTO-STOP] 5h 50m shift complete — Clean exit!", flush=True)
+              os._exit(0)
+
+          threading.Thread(target=_cf_watchdog, daemon=True).start()
+          threading.Thread(target=_auto_stop_watchdog, daemon=True).start()
+
+          print("🔌 GitHub Cloud (Root + Auto-Stop) -> Original USA VIP Studio connect ho raha hai...", flush=True)
+          _c = re.sub(r'[^A-Za-z0-9+/=_-]', '', KEY_5TB).replace('-', '+').replace('_', '/')
+          _b = json.loads(base64.b64decode(_c + '=' * (-len(_c) % 4)).decode('utf-8'))
+          _CREDS = Credentials(
+              token=_b['tok'].get('access_token'),
+              refresh_token=_b['tok']['refresh_token'],
+              token_uri='https://oauth2.googleapis.com/token',
+              client_id=_b['cid'].strip(),
+              client_secret=_b['csec'].strip(),
+              scopes=['https://www.googleapis.com/auth/drive']
+          )
+          _CREDS.refresh(Request())
+          _SVC = build('drive', 'v3', credentials=_CREDS, cache_discovery=False)
+
+          _m = re.search(r'/folders/([a-zA-Z0-9_-]{10,})', STUDIO_FOLDER_ID)
+          _ROOT_ID = _m.group(1) if _m else STUDIO_FOLDER_ID
+          SKIP_KW = ("clone", "copy", "backup", "bak", "old", "dup", "temp", "tmp", "rollback", "voice_shield")
+
+          def _ls_q(pid, extra):
+              return _SVC.files().list(
+                  q=f"'{pid}' in parents and trashed=false and {extra}",
+                  orderBy='modifiedTime desc', pageSize=50,
+                  fields="files(id,name,mimeType,size,modifiedTime,parents)",
+                  supportsAllDrives=True, includeItemsFromAllDrives=True
+              ).execute().get('files', [])
+
+          _flds = _ls_q(_ROOT_ID, "mimeType='application/vnd.google-apps.folder'")
+          _fc = next((f for f in _flds if any(k in f['name'].lower() for k in ('coding', 'code', 'script')) and not any(s in f['name'].lower() for s in SKIP_KW)), None)
+          assert _fc, "❌ Original Coding folder nahi mila!"
+
+          _zips = [f for f in _ls_q(_fc['id'], "mimeType!='application/vnd.google-apps.folder'") if f['name'].lower().endswith('.zip') and not any(s in f['name'].lower() for s in SKIP_KW)]
+          _zips.sort(key=lambda x: ('studio' in x['name'].lower(), x.get('modifiedTime', '')), reverse=True)
+
+          _ZIP_META, _ZIP_LOCAL = None, None
+          for _cand in _zips:
+              _p = os.path.join('/tmp', _cand['name'])
+              with open(_p, 'wb') as _fh:
+                  _dl = MediaIoBaseDownload(_fh, _SVC.files().get_media(fileId=_cand['id'], supportsAllDrives=True), chunksize=32 * 1024 * 1024)
+                  _done = False
+                  while not _done:
+                      _, _done = _dl.next_chunk()
+              with zipfile.ZipFile(_p, 'r') as _zf:
+                  if 'boot_studio.py' in _zf.namelist() and 'Part 1 F.py' in _zf.namelist():
+                      _ZIP_META, _ZIP_LOCAL = _cand, _p
+                      break
+          assert _ZIP_META, "❌ Original Master Studio ZIP nahi mili!"
+          print(f"✅ Loaded Master Studio: {_ZIP_META['name']}", flush=True)
+
+          with zipfile.ZipFile(_ZIP_LOCAL, 'r') as _zf:
+              _boot = _zf.read('boot_studio.py').decode('utf-8')
+
+          exec(compile(_boot, 'boot_studio.py', 'exec'), globals())
+
+          print("🟢 VIP Studio Cloud Active (Net-Off + Auto-Stop Ready)...", flush=True)
+          while True:
+              time.sleep(300)
+              print("💓 VIP Studio Cloud Alive...", flush=True)
+          EOF
