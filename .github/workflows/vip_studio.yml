@@ -7,12 +7,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 358
     steps:
-      - name: Setup Cloud Engine (Colab-Mirror Root + FFmpeg + Cloudflared)
+      - name: Setup Cloud Engine (Colab-Mirror Root + FFmpeg + OpenSSH)
         run: |
           sudo mkdir -p /content /usr/local/share/fonts && sudo chmod 777 /content
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android || true
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fontconfig fonts-dejavu-core fonts-liberation libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 libsndfile1 curl wget unzip python3-venv
+          sudo apt-get install -y -qq ffmpeg openssh-client fontconfig fonts-dejavu-core fonts-liberation libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 libsndfile1 curl wget unzip python3-venv
           curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
           sudo install -m 755 /tmp/cloudflared /usr/local/bin/cloudflared
           sudo python3 -m venv --system-site-packages /opt/vipenv
@@ -20,13 +20,15 @@ jobs:
           sudo /opt/vipenv/bin/pip install -q --no-cache-dir google-api-python-client google-auth google-auth-httplib2 google-auth-oauthlib pillow numpy scipy pandas matplotlib scikit-image imageio imageio-ffmpeg psutil tqdm pydub soundfile fonttools requests flask flask-cors beautifulsoup4 lxml pyyaml python-dateutil pytz nest_asyncio ipython opencv-python-headless faster-whisper easyocr
           sudo /opt/vipenv/bin/pip install -q --no-cache-dir mediapipe || true
 
-      - name: Launch USA VIP Studio Live Site (Root + Single Verified Link + Auto-Stop)
+      - name: Launch USA VIP Studio Live Site (Zero-NXDOMAIN Dual HTTPS Tunnels + Auto-Stop)
         env:
           PYTHONUNBUFFERED: "1"
           KEY_5TB: ${{ secrets.KEY_5TB }}
           STUDIO_FOLDER_ID: ${{ secrets.STUDIO_FOLDER_ID }}
         run: |
           cd /content
+          rm -f /tmp/vip_tunnel_key /tmp/vip_tunnel_key.pub
+          ssh-keygen -q -t ed25519 -N "" -f /tmp/vip_tunnel_key
           sudo env "HOME=/root" "PYTHONUNBUFFERED=1" "KEY_5TB=${KEY_5TB}" "STUDIO_FOLDER_ID=${STUDIO_FOLDER_ID}" "PATH=/opt/vipenv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" /opt/vipenv/bin/python3 -u - << 'EOF'
           import os, re, sys, time, json, base64, socket, types, zipfile, logging, threading, subprocess
           import importlib.machinery, psutil, google, requests
@@ -70,106 +72,91 @@ jobs:
           if not KEY_5TB:
               raise RuntimeError("❌ KEY_5TB secret missing!")
 
-          def _is_flask_port(port):
-              try:
-                  r = requests.get(f"http://127.0.0.1:{port}/", timeout=2.0)
-                  return r.status_code < 500
-              except Exception:
-                  return False
+          def _wait_for_flask_port():
+              while True:
+                  for p in (7860, 5000, 8000, 8080, 5050, 8501):
+                      try:
+                          r = requests.get(f"http://127.0.0.1:{p}/", timeout=2.0)
+                          if r.status_code < 500:
+                              return p
+                      except Exception:
+                          pass
+                  time.sleep(2)
 
-          def _cloudflared_running():
-              for pr in psutil.process_iter(['name', 'cmdline']):
-                  try:
-                      nm = (pr.info.get('name') or '').lower()
-                      cmd = ' '.join(pr.info.get('cmdline') or []).lower()
-                      if 'cloudflared' in nm or 'cloudflared' in cmd:
-                          return True
-                  except Exception:
-                      pass
-              return False
-
-          def _verify_public_url(url, wait_s=45):
-              deadline = time.time() + wait_s
-              while time.time() < deadline:
+          def _verify_live_http(url, tries=12):
+              for _ in range(tries):
                   try:
                       r = requests.get(url, timeout=4.0, allow_redirects=True)
                       if r.status_code < 500:
-                          return True
+                          return r.status_code
                   except Exception:
                       pass
-                  time.sleep(2.5)
-              return False
+                  time.sleep(1.5)
+              return None
 
-          _CF_SEEN = set()
-          _CF_LOCK = threading.Lock()
-
-          def _announce_verified(url, src="Port 7860"):
-              with _CF_LOCK:
-                  if url in _CF_SEEN:
-                      return
-                  _CF_SEEN.add(url)
-              def _wait_and_print():
-                  ok = _verify_public_url(url, wait_s=45)
-                  status = "DNS + HTTP 200 VERIFIED ✅" if ok else "DNS Propagating — 10s baad Reload karein ⏳"
-                  print("\n" + "=" * 68, flush=True)
-                  print(f"🚀 ===> LIVE VIP STUDIO LINK ({src} · {status}) <===", flush=True)
-                  print(f"🔗 {url}", flush=True)
-                  print("=" * 68 + "\n", flush=True)
-              threading.Thread(target=_wait_and_print, daemon=True).start()
-
-          _orig_stdout_write = sys.stdout.write
-          def _wrapped_write(s):
-              if isinstance(s, str) and 'trycloudflare.com' in s:
-                  for _u in re.findall(r'https://[a-zA-Z0-9-]+\.trycloudflare\.com', s):
-                      _announce_verified(_u, src="Port 7860")
-              return _orig_stdout_write(s)
-          sys.stdout.write = _wrapped_write
-
-          _orig_html = _ipd.HTML
-          def _wrap_html(data=None, *a, **kw):
-              if isinstance(data, str) and 'trycloudflare.com' in data:
-                  for _u in re.findall(r'https://[a-zA-Z0-9-]+\.trycloudflare\.com', data):
-                      _announce_verified(_u, src="Port 7860")
-              return _orig_html(data, *a, **kw)
-          _ipd.HTML = _wrap_html
-
-          _orig_disp = _ipd.display
-          def _wrap_disp(*objs, **kw):
-              for _o in objs:
-                  txt = getattr(_o, 'data', None) or str(_o)
-                  if isinstance(txt, str) and 'trycloudflare.com' in txt:
-                      for _u in re.findall(r'https://[a-zA-Z0-9-]+\.trycloudflare\.com', txt):
-                          _announce_verified(_u, src="Port 7860")
-              return _orig_disp(*objs, **kw)
-          _ipd.display = _wrap_disp
-
-          def _cf_fallback_watchdog():
-              time.sleep(45)
-              if _CF_SEEN or _cloudflared_running():
-                  return
-              target_port = None
-              while target_port is None:
-                  if _CF_SEEN or _cloudflared_running():
-                      return
-                  for p in (7860, 5000, 8000, 8080, 5050, 8501):
-                      if _is_flask_port(p):
-                          target_port = p
-                          break
-                  if target_port is None:
-                      time.sleep(4)
+          def _run_ssh_tunnel(label, cmd, url_regex):
               while True:
-                  if _cloudflared_running():
-                      time.sleep(10)
-                      continue
-                  proc = subprocess.Popen(
-                      ["cloudflared", "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", f"http://127.0.0.1:{target_port}"],
-                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
-                  )
-                  for line in proc.stdout:
-                      m = re.search(r'https://[a-zA-Z0-9-]+\.trycloudflare\.com', line)
-                      if m:
-                          _announce_verified(m.group(0), src=f"Fallback Port {target_port}")
+                  try:
+                      proc = subprocess.Popen(
+                          cmd,
+                          stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT,
+                          text=True,
+                          bufsize=1,
+                      )
+                      announced = set()
+                      for line in proc.stdout:
+                          for m in re.finditer(url_regex, line):
+                              url = m.group(0).rstrip(".,;)")
+                              if url in announced:
+                                  continue
+                              announced.add(url)
+                              code = _verify_live_http(url)
+                              if code:
+                                  print("\n" + "=" * 70, flush=True)
+                                  print(f"✅ [{label}] 100% VERIFIED WORKING LINK (HTTP {code} · ZERO NXDOMAIN):", flush=True)
+                                  print(f"🔗 {url}", flush=True)
+                                  print("=" * 70 + "\n", flush=True)
+                      proc.wait()
+                  except Exception as e:
+                      print(f"⚠️ [{label}] Reconnecting ({e})...", flush=True)
                   time.sleep(5)
+
+          def _start_guaranteed_tunnels():
+              port = _wait_for_flask_port()
+              print(f"🌐 Flask confirmed on Port {port} — Launching 2 Zero-NXDOMAIN HTTPS Tunnels...", flush=True)
+
+              cmd_lhr = [
+                  "ssh", "-T", "-i", "/tmp/vip_tunnel_key",
+                  "-o", "StrictHostKeyChecking=no",
+                  "-o", "UserKnownHostsFile=/dev/null",
+                  "-o", "BatchMode=yes",
+                  "-o", "ServerAliveInterval=30",
+                  "-o", "ServerAliveCountMax=3",
+                  "-R", f"80:127.0.0.1:{port}",
+                  "nokey@localhost.run",
+              ]
+              cmd_pinggy = [
+                  "ssh", "-T", "-p", "443", "-i", "/tmp/vip_tunnel_key",
+                  "-o", "StrictHostKeyChecking=no",
+                  "-o", "UserKnownHostsFile=/dev/null",
+                  "-o", "BatchMode=yes",
+                  "-o", "ServerAliveInterval=30",
+                  "-o", "ServerAliveCountMax=3",
+                  f"-R0:127.0.0.1:{port}",
+                  "free@a.pinggy.io",
+              ]
+              threading.Thread(
+                  target=_run_ssh_tunnel,
+                  args=("PRIMARY LINK · LOCALHOST.RUN", cmd_lhr, r"https://[a-zA-Z0-9-]+\.lhr\.life"),
+                  daemon=True,
+              ).start()
+              threading.Thread(
+                  target=_run_ssh_tunnel,
+                  args=("BACKUP LINK · PINGGY HTTPS", cmd_pinggy, r"https://[a-zA-Z0-9.-]+\.pinggy\.link"),
+                  daemon=True,
+              ).start()
 
           def _auto_stop_watchdog():
               started = False
@@ -208,10 +195,10 @@ jobs:
               print("\n⏱️ [AUTO-STOP] 5h 50m shift complete — Clean exit!", flush=True)
               os._exit(0)
 
-          threading.Thread(target=_cf_fallback_watchdog, daemon=True).start()
+          threading.Thread(target=_start_guaranteed_tunnels, daemon=True).start()
           threading.Thread(target=_auto_stop_watchdog, daemon=True).start()
 
-          print("🔌 GitHub Cloud (Root + Auto-Stop) -> Original USA VIP Studio connect ho raha hai...", flush=True)
+          print("🔌 GitHub Cloud (Root + Zero-NXDOMAIN Tunnels + Auto-Stop) -> Connecting...", flush=True)
           _c = re.sub(r'[^A-Za-z0-9+/=_-]', '', KEY_5TB).replace('-', '+').replace('_', '/')
           _b = json.loads(base64.b64decode(_c + '=' * (-len(_c) % 4)).decode('utf-8'))
           _CREDS = Credentials(
@@ -276,7 +263,7 @@ jobs:
 
           exec(compile(_boot, 'boot_studio.py', 'exec'), globals())
 
-          print("🟢 VIP Studio Cloud Active (Net-Off + Auto-Stop Ready)...", flush=True)
+          print("🟢 VIP Studio Cloud Active (Zero-NXDOMAIN Tunnels + Auto-Stop Ready)...", flush=True)
           while True:
               time.sleep(300)
               print("💓 VIP Studio Cloud Alive...", flush=True)
