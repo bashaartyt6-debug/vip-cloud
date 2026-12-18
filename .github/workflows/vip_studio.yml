@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 358
     steps:
-      - name: Setup Cloud Engine (Colab-Mirror Root + FFmpeg + OpenSSH)
+      - name: Setup Cloud Engine (Colab-Mirror Root + FFmpeg + OpenSSH + Cloudflared)
         run: |
           sudo mkdir -p /content /usr/local/share/fonts && sudo chmod 777 /content
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android || true
@@ -20,16 +20,17 @@ jobs:
           sudo /opt/vipenv/bin/pip install -q --no-cache-dir google-api-python-client google-auth google-auth-httplib2 google-auth-oauthlib pillow numpy scipy pandas matplotlib scikit-image imageio imageio-ffmpeg psutil tqdm pydub soundfile fonttools requests flask flask-cors beautifulsoup4 lxml pyyaml python-dateutil pytz nest_asyncio ipython opencv-python-headless faster-whisper easyocr
           sudo /opt/vipenv/bin/pip install -q --no-cache-dir mediapipe || true
 
-      - name: Launch USA VIP Studio Live Site (Visible Tunnel Logs + Auto-Stop)
+      - name: Launch USA VIP Studio Live Site (Root + DoH-Verified Tunnels + Auto-Stop)
         env:
           PYTHONUNBUFFERED: "1"
           KEY_5TB: ${{ secrets.KEY_5TB }}
           STUDIO_FOLDER_ID: ${{ secrets.STUDIO_FOLDER_ID }}
         run: |
           cd /content
-          sudo rm -f /tmp/vip_tunnel_key /tmp/vip_tunnel_key.pub
+          sudo rm -f /tmp/vip_tunnel_key /tmp/vip_tunnel_key.pub /tmp/cf_studio.log
           sudo ssh-keygen -q -t ed25519 -N "" -f /tmp/vip_tunnel_key
-          sudo env "HOME=/root" "PYTHONUNBUFFERED=1" "KEY_5TB=${KEY_5TB}" "STUDIO_FOLDER_ID=${STUDIO_FOLDER_ID}" "PATH=/opt/vipenv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" /opt/vipenv/bin/python3 -u - << 'EOF'
+          sudo chmod 600 /tmp/vip_tunnel_key
+          sudo env "HOME=/root" "PYTHONUNBUFFERED=1" "GITHUB_ACTIONS=${GITHUB_ACTIONS:-true}" "GITHUB_RUN_ID=${GITHUB_RUN_ID:-1}" "KEY_5TB=${KEY_5TB}" "STUDIO_FOLDER_ID=${STUDIO_FOLDER_ID}" "PATH=/opt/vipenv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" /opt/vipenv/bin/python3 -u - << 'EOF'
           import os, re, sys, time, json, base64, socket, types, zipfile, logging, threading, subprocess
           import importlib.machinery, psutil, google, requests
           import IPython.display as _ipd
@@ -72,9 +73,114 @@ jobs:
           if not KEY_5TB:
               raise RuntimeError("❌ KEY_5TB secret missing!")
 
+          _LIVE_URLS = {}
+          _LIVE_LOCK = threading.Lock()
+          _CF_CHECKED = set()
+          _ANSI_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+
+          def _doh_ips(host):
+              ips = []
+              for doh in (
+                  f"https://cloudflare-dns.com/dns-query?name={host}&type=A",
+                  f"https://dns.google/resolve?name={host}&type=A",
+              ):
+                  try:
+                      r = requests.get(doh, headers={'accept': 'application/dns-json'}, timeout=5)
+                      if r.status_code == 200:
+                          for ans in (r.json().get('Answer') or []):
+                              if ans.get('type') == 1 and ans.get('data'):
+                                  ips.append(ans['data'])
+                      if ips:
+                          break
+                  except Exception:
+                      pass
+              return ips
+
+          def _curl_with_doh(url, host, ip):
+              try:
+                  pr = subprocess.run(
+                      ["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "7",
+                       "--resolve", f"{host}:443:{ip}", url],
+                      capture_output=True, text=True, timeout=10
+                  )
+                  code = pr.stdout.strip()
+                  return int(code) if code.isdigit() else 0, (pr.stderr or '').strip()[:120]
+              except Exception as e:
+                  return 0, str(e)[:120]
+
+          def _check_url_clean(url, tries=8, use_doh_first=False):
+              host = url.split('://', 1)[1].split('/', 1)[0]
+              last_info = "no response"
+              for attempt in range(tries):
+                  if use_doh_first:
+                      ips = _doh_ips(host)
+                      if not ips:
+                          last_info = "DNS A-record not yet published (DoH empty)"
+                          time.sleep(2.5)
+                          continue
+                      code, err = _curl_with_doh(url, host, ips[0])
+                      if 100 <= code < 500:
+                          return code, f"DoH={ips[0]}"
+                      last_info = f"DoH={ips[0]} http={code} {err}".strip()
+                      time.sleep(2.0)
+                  else:
+                      try:
+                          r = requests.get(url, timeout=6.0, allow_redirects=True)
+                          if r.status_code < 500:
+                              return r.status_code, "direct"
+                          last_info = f"http={r.status_code}"
+                      except Exception as e:
+                          last_info = f"{type(e).__name__}: {str(e)[:80]}"
+                      time.sleep(2.0)
+              return None, last_info
+
+          def _record_live(label, url, detail):
+              with _LIVE_LOCK:
+                  _LIVE_URLS[label] = (url, detail)
+              print("\n" + "=" * 68, flush=True)
+              print(f"✅ [{label}] VERIFIED LIVE ({detail}) — OPEN THIS LINK:", flush=True)
+              print(f"🔗 {url}", flush=True)
+              print("=" * 68 + "\n", flush=True)
+
+          def _print_cf_log_tail():
+              if os.path.exists('/tmp/cf_studio.log'):
+                  try:
+                      lines = [l.strip() for l in open('/tmp/cf_studio.log', errors='replace').read().splitlines() if l.strip()]
+                      tail = lines[-6:]
+                      if tail:
+                          print("   📋 [cf_studio.log tail]:", flush=True)
+                          for tl in tail:
+                              print(f"      {tl[:180]}", flush=True)
+                  except Exception:
+                      pass
+
+          def _verify_cf_bg(url):
+              with _LIVE_LOCK:
+                  if url in _CF_CHECKED:
+                      return
+                  _CF_CHECKED.add(url)
+              def _job():
+                  print(f"🔍 [CLOUDFLARE CHECK] Checking DoH + HTTPS for: {url}", flush=True)
+                  code, info = _check_url_clean(url, tries=10, use_doh_first=True)
+                  if code:
+                      _record_live("CLOUDFLARE", url, f"HTTP {code} · {info}")
+                  else:
+                      print(f"⚠️ [CLOUDFLARE DEAD/UNREACHABLE] {url} -> {info}", flush=True)
+                      _print_cf_log_tail()
+                      print("   ↪ Skip trycloudflare link above and use the verified [LHR] / [PINGGY] / [SERVEO] link below.", flush=True)
+              threading.Thread(target=_job, daemon=True).start()
+
+          _orig_write = sys.stdout.write
+          def _watch_write(s):
+              if isinstance(s, str) and 'trycloudflare.com' in s:
+                  for _u in re.findall(r'https://[a-zA-Z0-9-]+\.trycloudflare\.com', s):
+                      _verify_cf_bg(_u)
+              return _orig_write(s)
+          sys.stdout.write = _watch_write
+
           def _wait_for_flask_port():
               while True:
-                  for p in (7860, 5000, 8000, 8080, 5050, 8501):
+                  for p in (7860, 8080, 5000, 8888, 8000, 5050, 8501):
                       try:
                           r = requests.get(f"http://127.0.0.1:{p}/", timeout=2.0)
                           if r.status_code < 500:
@@ -83,22 +189,11 @@ jobs:
                           pass
                   time.sleep(2)
 
-          def _check_url(url, tries=6):
-              last_err = None
-              for _ in range(tries):
-                  try:
-                      r = requests.get(url, timeout=5.0, allow_redirects=True)
-                      return r.status_code, None
-                  except Exception as e:
-                      last_err = f"{type(e).__name__}: {str(e)[:80]}"
-                  time.sleep(2.0)
-              return None, last_err
-
           def _run_ssh_tunnel(label, cmd, url_regex):
               attempt = 0
-              while attempt < 5:
+              while attempt < 6:
                   attempt += 1
-                  print(f"🔌 [{label}] Starting (attempt {attempt})...", flush=True)
+                  print(f"🔌 [{label}] Starting (attempt {attempt}/6)...", flush=True)
                   try:
                       proc = subprocess.Popen(
                           cmd,
@@ -106,63 +201,60 @@ jobs:
                           stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT,
                           text=True,
+                          errors='replace',
                           bufsize=1,
                       )
                       seen = set()
-                      for raw_line in proc.stdout:
-                          line = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', raw_line).strip()
-                          if not line:
-                              continue
-                          low = line.lower()
-                          if any(k in low for k in ('http://', 'https://', 'error', 'denied', 'refused', 'closed', 'timeout', 'failed', 'tunneled', 'forward', 'could not')):
-                              print(f"   [{label}] {line[:180]}", flush=True)
-                          for m in re.finditer(url_regex, line):
-                              url = m.group(0).rstrip(".,;)")
-                              if url in seen:
+                      buf = ""
+                      while True:
+                          ch = proc.stdout.read(1)
+                          if not ch:
+                              break
+                          if ch in ('\n', '\r'):
+                              line = _ANSI_RE.sub('', buf).strip()
+                              buf = ""
+                              if not line:
                                   continue
-                              seen.add(url)
-                              print(f"\n🔗 [{label}] CANDIDATE URL: {url} (checking reachability...)", flush=True)
-                              code, err = _check_url(url)
-                              if code and code < 500:
-                                  print("=" * 68, flush=True)
-                                  print(f"✅ [{label}] REACHABLE (HTTP {code}) — OPEN THIS LINK:", flush=True)
-                                  print(f"👉 {url}", flush=True)
-                                  print("=" * 68 + "\n", flush=True)
-                              else:
-                                  print(f"⚠️ [{label}] Check returned status={code}, err={err} — URL: {url}", flush=True)
+                              low = line.lower()
+                              if any(k in low for k in ('http://', 'https://', 'error', 'denied', 'refused', 'closed', 'timeout', 'failed', 'tunneled', 'forward', 'could not')):
+                                  print(f"   [{label}] {line[:180]}", flush=True)
+                              for m in re.finditer(url_regex, line):
+                                  url = m.group(0).rstrip(".,;)")
+                                  if 'admin.' in url.lower() or url in seen:
+                                      continue
+                                  seen.add(url)
+                                  code, info = _check_url_clean(url, tries=6, use_doh_first=False)
+                                  if code:
+                                      _record_live(label, url, f"HTTP {code} · {info}")
+                                  else:
+                                      print(f"   ⚠️ [{label}] Probe failed for {url} -> {info}", flush=True)
+                          else:
+                              buf += ch
                       rc = proc.wait()
-                      print(f"⚠️ [{label}] Exited with code {rc}.", flush=True)
+                      print(f"   ⚠️ [{label}] Exited (code {rc}).", flush=True)
                   except Exception as e:
-                      print(f"⚠️ [{label}] Exception: {type(e).__name__}: {e}", flush=True)
+                      print(f"   ⚠️ [{label}] Error: {type(e).__name__}: {e}", flush=True)
                   time.sleep(8)
-              print(f"🛑 [{label}] Stopped after {attempt} attempts.", flush=True)
+              print(f"🛑 [{label}] Reached max attempts.", flush=True)
 
-          def _start_backup_tunnels():
+          def _start_tunnels():
               port = _wait_for_flask_port()
-              print(f"🌐 Flask confirmed on Port {port} — Starting SSH HTTPS Tunnels (with live logs)...", flush=True)
+              print(f"🌐 Flask confirmed on Port {port} — Launching Verified Tunnels (LHR + PINGGY + SERVEO)...", flush=True)
 
-              cmd_lhr = [
+              base_ssh = [
                   "ssh", "-T", "-i", "/tmp/vip_tunnel_key",
+                  "-o", "IdentitiesOnly=yes",
                   "-o", "StrictHostKeyChecking=no",
                   "-o", "UserKnownHostsFile=/dev/null",
-                  "-o", "BatchMode=yes",
                   "-o", "ConnectTimeout=15",
+                  "-o", "NumberOfPasswordPrompts=1",
                   "-o", "ServerAliveInterval=30",
                   "-o", "ServerAliveCountMax=3",
-                  "-R", f"80:127.0.0.1:{port}",
-                  "nokey@localhost.run",
               ]
-              cmd_pinggy = [
-                  "ssh", "-T", "-p", "443", "-i", "/tmp/vip_tunnel_key",
-                  "-o", "StrictHostKeyChecking=no",
-                  "-o", "UserKnownHostsFile=/dev/null",
-                  "-o", "BatchMode=yes",
-                  "-o", "ConnectTimeout=15",
-                  "-o", "ServerAliveInterval=30",
-                  "-o", "ServerAliveCountMax=3",
-                  f"-R0:127.0.0.1:{port}",
-                  "free@a.pinggy.io",
-              ]
+              cmd_lhr = base_ssh + ["-R", f"80:127.0.0.1:{port}", "nokey@localhost.run"]
+              cmd_pinggy = base_ssh + ["-p", "443", f"-R0:127.0.0.1:{port}", "free@a.pinggy.io"]
+              cmd_serveo = base_ssh + ["-R", f"80:127.0.0.1:{port}", "serveo.net"]
+
               threading.Thread(
                   target=_run_ssh_tunnel,
                   args=("LHR", cmd_lhr, r"https://[a-zA-Z0-9-]+\.lhr\.life"),
@@ -173,6 +265,26 @@ jobs:
                   args=("PINGGY", cmd_pinggy, r"https://[a-zA-Z0-9.-]+\.pinggy(?:-free)?\.link"),
                   daemon=True,
               ).start()
+              threading.Thread(
+                  target=_run_ssh_tunnel,
+                  args=("SERVEO", cmd_serveo, r"https://[a-zA-Z0-9.-]+\.(?:serveo\.net|serveousercontent\.com)"),
+                  daemon=True,
+              ).start()
+
+              def _summary_loop():
+                  time.sleep(35)
+                  while True:
+                      with _LIVE_LOCK:
+                          snap = dict(_LIVE_URLS)
+                      if snap:
+                          print("\n📌 LIVE VERIFIED STUDIO LINKS (choose any):", flush=True)
+                          for k, (u, d) in snap.items():
+                              print(f"   • [{k}] {u} ({d})", flush=True)
+                          print("", flush=True)
+                      else:
+                          print("⏳ Still waiting for a verified HTTP-200 tunnel link (check [LHR]/[PINGGY]/[SERVEO] lines above)...", flush=True)
+                      time.sleep(120)
+              threading.Thread(target=_summary_loop, daemon=True).start()
 
           def _auto_stop_watchdog():
               started = False
@@ -211,10 +323,10 @@ jobs:
               print("\n⏱️ [AUTO-STOP] 5h 50m shift complete — Clean exit!", flush=True)
               os._exit(0)
 
-          threading.Thread(target=_start_backup_tunnels, daemon=True).start()
+          threading.Thread(target=_start_tunnels, daemon=True).start()
           threading.Thread(target=_auto_stop_watchdog, daemon=True).start()
 
-          print("🔌 GitHub Cloud (Root + Visible Tunnel Logs + Auto-Stop) -> Connecting...", flush=True)
+          print("🔌 GitHub Cloud (Root + Env Preserved + DoH-Verified Tunnels + Auto-Stop) -> Connecting...", flush=True)
           _c = re.sub(r'[^A-Za-z0-9+/=_-]', '', KEY_5TB).replace('-', '+').replace('_', '/')
           _b = json.loads(base64.b64decode(_c + '=' * (-len(_c) % 4)).decode('utf-8'))
           _CREDS = Credentials(
@@ -274,14 +386,4 @@ jobs:
           assert _ZIP_META, "❌ Original Master Studio ZIP nahi mili!"
           print(f"✅ Loaded Master Studio: {_ZIP_META['name']}", flush=True)
 
-          with zipfile.ZipFile(_ZIP_LOCAL, 'r') as _zf:
-              _boot = _zf.read('boot_studio.py').decode('utf-8')
-
-          exec(compile(_boot, 'boot_studio.py', 'exec'), globals())
-
-          print("🟢 VIP Studio Cloud Active (Visible Tunnel Logs + Auto-Stop Ready)...", flush=True)
-          while True:
-              time.sleep(300)
-              print("💓 VIP Studio Cloud Alive...", flush=True)
-          EOF
-          
+          with zipfile.Zip
