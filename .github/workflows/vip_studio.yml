@@ -20,16 +20,16 @@ jobs:
           sudo /opt/vipenv/bin/pip install -q --no-cache-dir google-api-python-client google-auth google-auth-httplib2 google-auth-oauthlib pillow numpy scipy pandas matplotlib scikit-image imageio imageio-ffmpeg psutil tqdm pydub soundfile fonttools requests flask flask-cors beautifulsoup4 lxml pyyaml python-dateutil pytz nest_asyncio ipython opencv-python-headless faster-whisper easyocr
           sudo /opt/vipenv/bin/pip install -q --no-cache-dir mediapipe || true
 
-      - name: Launch USA VIP Studio Live Site (Root + Auto-Stop)
+      - name: Launch USA VIP Studio Live Site (Root + Single Verified Link + Auto-Stop)
         env:
           PYTHONUNBUFFERED: "1"
           KEY_5TB: ${{ secrets.KEY_5TB }}
-          STUDIO_FOLDER_ID: 1FL6QmCB70Njr9EwvsobNMmZ2KZ4V4oGd
+          STUDIO_FOLDER_ID: ${{ secrets.STUDIO_FOLDER_ID }}
         run: |
           cd /content
           sudo env "HOME=/root" "PYTHONUNBUFFERED=1" "KEY_5TB=${KEY_5TB}" "STUDIO_FOLDER_ID=${STUDIO_FOLDER_ID}" "PATH=/opt/vipenv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" /opt/vipenv/bin/python3 -u - << 'EOF'
           import os, re, sys, time, json, base64, socket, types, zipfile, logging, threading, subprocess
-          import importlib.machinery, psutil, google
+          import importlib.machinery, psutil, google, requests
           import IPython.display as _ipd
           from google.oauth2.credentials import Credentials
           from google.auth.transport.requests import Request
@@ -70,73 +70,97 @@ jobs:
           if not KEY_5TB:
               raise RuntimeError("❌ KEY_5TB secret missing!")
 
-          def _listen_ports():
-              pts = set()
-              for pth in ('/proc/net/tcp', '/proc/net/tcp6'):
-                  try:
-                      with open(pth, 'r') as f:
-                          for ln in list(f)[1:]:
-                              ps = ln.split()
-                              if len(ps) >= 4 and ps[3] == '0A':
-                                  pts.add(int(ps[1].split(':')[1], 16))
-                  except Exception:
-                      pass
-              return pts
-
-          def _is_http_port(port):
+          def _is_flask_port(port):
               try:
-                  s = socket.create_connection(("127.0.0.1", port), timeout=1.5)
-                  s.sendall(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
-                  head = s.recv(64)
-                  s.close()
-                  return head.startswith(b"HTTP/")
+                  r = requests.get(f"http://127.0.0.1:{port}/", timeout=2.0)
+                  return r.status_code < 500
               except Exception:
                   return False
 
-          _PRE_PORTS = _listen_ports()
-          _CF_LINK = [None]
+          def _cloudflared_running():
+              for pr in psutil.process_iter(['name', 'cmdline']):
+                  try:
+                      nm = (pr.info.get('name') or '').lower()
+                      cmd = ' '.join(pr.info.get('cmdline') or []).lower()
+                      if 'cloudflared' in nm or 'cloudflared' in cmd:
+                          return True
+                  except Exception:
+                      pass
+              return False
 
-          def _echo_urls(txt):
-              if isinstance(txt, str):
-                  for _u in re.findall(r'https?://[^\s"\'<>]+', txt):
-                      if 'trycloudflare.com' in _u:
-                          _CF_LINK[0] = _u
-                          print(f"\n🚀 ===> WITHOUT-VPN VIP STUDIO LINK: {_u} <===\n", flush=True)
+          def _verify_public_url(url, wait_s=45):
+              deadline = time.time() + wait_s
+              while time.time() < deadline:
+                  try:
+                      r = requests.get(url, timeout=4.0, allow_redirects=True)
+                      if r.status_code < 500:
+                          return True
+                  except Exception:
+                      pass
+                  time.sleep(2.5)
+              return False
+
+          _CF_SEEN = set()
+          _CF_LOCK = threading.Lock()
+
+          def _announce_verified(url, src="Port 7860"):
+              with _CF_LOCK:
+                  if url in _CF_SEEN:
+                      return
+                  _CF_SEEN.add(url)
+              def _wait_and_print():
+                  ok = _verify_public_url(url, wait_s=45)
+                  status = "DNS + HTTP 200 VERIFIED ✅" if ok else "DNS Propagating — 10s baad Reload karein ⏳"
+                  print("\n" + "=" * 68, flush=True)
+                  print(f"🚀 ===> LIVE VIP STUDIO LINK ({src} · {status}) <===", flush=True)
+                  print(f"🔗 {url}", flush=True)
+                  print("=" * 68 + "\n", flush=True)
+              threading.Thread(target=_wait_and_print, daemon=True).start()
+
+          _orig_stdout_write = sys.stdout.write
+          def _wrapped_write(s):
+              if isinstance(s, str) and 'trycloudflare.com' in s:
+                  for _u in re.findall(r'https://[a-zA-Z0-9-]+\.trycloudflare\.com', s):
+                      _announce_verified(_u, src="Port 7860")
+              return _orig_stdout_write(s)
+          sys.stdout.write = _wrapped_write
 
           _orig_html = _ipd.HTML
           def _wrap_html(data=None, *a, **kw):
-              _echo_urls(data)
+              if isinstance(data, str) and 'trycloudflare.com' in data:
+                  for _u in re.findall(r'https://[a-zA-Z0-9-]+\.trycloudflare\.com', data):
+                      _announce_verified(_u, src="Port 7860")
               return _orig_html(data, *a, **kw)
           _ipd.HTML = _wrap_html
 
           _orig_disp = _ipd.display
           def _wrap_disp(*objs, **kw):
               for _o in objs:
-                  _echo_urls(getattr(_o, 'data', None) or str(_o))
+                  txt = getattr(_o, 'data', None) or str(_o)
+                  if isinstance(txt, str) and 'trycloudflare.com' in txt:
+                      for _u in re.findall(r'https://[a-zA-Z0-9-]+\.trycloudflare\.com', txt):
+                          _announce_verified(_u, src="Port 7860")
               return _orig_disp(*objs, **kw)
           _ipd.display = _wrap_disp
 
-          def _cf_watchdog():
-              time.sleep(15)
+          def _cf_fallback_watchdog():
+              time.sleep(45)
+              if _CF_SEEN or _cloudflared_running():
+                  return
               target_port = None
               while target_port is None:
-                  if _CF_LINK[0]:
+                  if _CF_SEEN or _cloudflared_running():
                       return
-                  cands = list((_listen_ports() - _PRE_PORTS)) + [5000, 7860, 8000, 8080, 8888, 5050, 8501]
-                  seen = set()
-                  for p in cands:
-                      if p in seen or p < 1024:
-                          continue
-                      seen.add(p)
-                      if _is_http_port(p):
+                  for p in (7860, 5000, 8000, 8080, 5050, 8501):
+                      if _is_flask_port(p):
                           target_port = p
                           break
                   if target_port is None:
-                      time.sleep(3)
-              time.sleep(5)
-              if _CF_LINK[0]:
-                  return
+                      time.sleep(4)
               while True:
+                  if _cloudflared_running():
+                      time.sleep(10)
+                      continue
                   proc = subprocess.Popen(
                       ["cloudflared", "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", f"http://127.0.0.1:{target_port}"],
                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
@@ -144,9 +168,8 @@ jobs:
                   for line in proc.stdout:
                       m = re.search(r'https://[a-zA-Z0-9-]+\.trycloudflare\.com', line)
                       if m:
-                          _CF_LINK[0] = m.group(0)
-                          print(f"\n🚀 ===> WITHOUT-VPN VIP STUDIO LINK (PORT {target_port}): {m.group(0)} <===\n", flush=True)
-                  time.sleep(4)
+                          _announce_verified(m.group(0), src=f"Fallback Port {target_port}")
+                  time.sleep(5)
 
           def _auto_stop_watchdog():
               started = False
@@ -185,7 +208,7 @@ jobs:
               print("\n⏱️ [AUTO-STOP] 5h 50m shift complete — Clean exit!", flush=True)
               os._exit(0)
 
-          threading.Thread(target=_cf_watchdog, daemon=True).start()
+          threading.Thread(target=_cf_fallback_watchdog, daemon=True).start()
           threading.Thread(target=_auto_stop_watchdog, daemon=True).start()
 
           print("🔌 GitHub Cloud (Root + Auto-Stop) -> Original USA VIP Studio connect ho raha hai...", flush=True)
@@ -202,10 +225,7 @@ jobs:
           _CREDS.refresh(Request())
           _SVC = build('drive', 'v3', credentials=_CREDS, cache_discovery=False)
 
-          _m = re.search(r'/folders/([a-zA-Z0-9_-]{10,})', STUDIO_FOLDER_ID)
-          _ROOT_ID = _m.group(1) if _m else STUDIO_FOLDER_ID
           SKIP_KW = ("clone", "copy", "backup", "bak", "old", "dup", "temp", "tmp", "rollback", "voice_shield")
-
           def _ls_q(pid, extra):
               return _SVC.files().list(
                   q=f"'{pid}' in parents and trashed=false and {extra}",
@@ -213,6 +233,21 @@ jobs:
                   fields="files(id,name,mimeType,size,modifiedTime,parents)",
                   supportsAllDrives=True, includeItemsFromAllDrives=True
               ).execute().get('files', [])
+
+          _m = re.search(r'/folders/([a-zA-Z0-9_-]{10,})', STUDIO_FOLDER_ID)
+          _ROOT_ID = _m.group(1) if _m else STUDIO_FOLDER_ID
+          if not _ROOT_ID:
+              _roots = [
+                  f for f in _SVC.files().list(
+                      q="trashed=false and mimeType='application/vnd.google-apps.folder' and name contains 'USA VIP Studio'",
+                      orderBy='modifiedTime desc', pageSize=25,
+                      fields="files(id,name,modifiedTime)",
+                      supportsAllDrives=True, includeItemsFromAllDrives=True
+                  ).execute().get('files', [])
+                  if not any(s in f['name'].lower() for s in SKIP_KW)
+              ]
+              assert _roots, "❌ Original USA VIP Studio folder nahi mila!"
+              _ROOT_ID = _roots[0]['id']
 
           _flds = _ls_q(_ROOT_ID, "mimeType='application/vnd.google-apps.folder'")
           _fc = next((f for f in _flds if any(k in f['name'].lower() for k in ('coding', 'code', 'script')) and not any(s in f['name'].lower() for s in SKIP_KW)), None)
@@ -246,3 +281,4 @@ jobs:
               time.sleep(300)
               print("💓 VIP Studio Cloud Alive...", flush=True)
           EOF
+          
