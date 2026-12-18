@@ -20,15 +20,15 @@ jobs:
           sudo /opt/vipenv/bin/pip install -q --no-cache-dir google-api-python-client google-auth google-auth-httplib2 google-auth-oauthlib pillow numpy scipy pandas matplotlib scikit-image imageio imageio-ffmpeg psutil tqdm pydub soundfile fonttools requests flask flask-cors beautifulsoup4 lxml pyyaml python-dateutil pytz nest_asyncio ipython opencv-python-headless faster-whisper easyocr
           sudo /opt/vipenv/bin/pip install -q --no-cache-dir mediapipe || true
 
-      - name: Launch USA VIP Studio Live Site (Zero-NXDOMAIN Dual HTTPS Tunnels + Auto-Stop)
+      - name: Launch USA VIP Studio Live Site (Visible Tunnel Logs + Auto-Stop)
         env:
           PYTHONUNBUFFERED: "1"
           KEY_5TB: ${{ secrets.KEY_5TB }}
           STUDIO_FOLDER_ID: ${{ secrets.STUDIO_FOLDER_ID }}
         run: |
           cd /content
-          rm -f /tmp/vip_tunnel_key /tmp/vip_tunnel_key.pub
-          ssh-keygen -q -t ed25519 -N "" -f /tmp/vip_tunnel_key
+          sudo rm -f /tmp/vip_tunnel_key /tmp/vip_tunnel_key.pub
+          sudo ssh-keygen -q -t ed25519 -N "" -f /tmp/vip_tunnel_key
           sudo env "HOME=/root" "PYTHONUNBUFFERED=1" "KEY_5TB=${KEY_5TB}" "STUDIO_FOLDER_ID=${STUDIO_FOLDER_ID}" "PATH=/opt/vipenv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" /opt/vipenv/bin/python3 -u - << 'EOF'
           import os, re, sys, time, json, base64, socket, types, zipfile, logging, threading, subprocess
           import importlib.machinery, psutil, google, requests
@@ -83,19 +83,22 @@ jobs:
                           pass
                   time.sleep(2)
 
-          def _verify_live_http(url, tries=12):
+          def _check_url(url, tries=6):
+              last_err = None
               for _ in range(tries):
                   try:
-                      r = requests.get(url, timeout=4.0, allow_redirects=True)
-                      if r.status_code < 500:
-                          return r.status_code
-                  except Exception:
-                      pass
-                  time.sleep(1.5)
-              return None
+                      r = requests.get(url, timeout=5.0, allow_redirects=True)
+                      return r.status_code, None
+                  except Exception as e:
+                      last_err = f"{type(e).__name__}: {str(e)[:80]}"
+                  time.sleep(2.0)
+              return None, last_err
 
           def _run_ssh_tunnel(label, cmd, url_regex):
-              while True:
+              attempt = 0
+              while attempt < 5:
+                  attempt += 1
+                  print(f"🔌 [{label}] Starting (attempt {attempt})...", flush=True)
                   try:
                       proc = subprocess.Popen(
                           cmd,
@@ -105,33 +108,45 @@ jobs:
                           text=True,
                           bufsize=1,
                       )
-                      announced = set()
-                      for line in proc.stdout:
+                      seen = set()
+                      for raw_line in proc.stdout:
+                          line = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', raw_line).strip()
+                          if not line:
+                              continue
+                          low = line.lower()
+                          if any(k in low for k in ('http://', 'https://', 'error', 'denied', 'refused', 'closed', 'timeout', 'failed', 'tunneled', 'forward', 'could not')):
+                              print(f"   [{label}] {line[:180]}", flush=True)
                           for m in re.finditer(url_regex, line):
                               url = m.group(0).rstrip(".,;)")
-                              if url in announced:
+                              if url in seen:
                                   continue
-                              announced.add(url)
-                              code = _verify_live_http(url)
-                              if code:
-                                  print("\n" + "=" * 70, flush=True)
-                                  print(f"✅ [{label}] 100% VERIFIED WORKING LINK (HTTP {code} · ZERO NXDOMAIN):", flush=True)
-                                  print(f"🔗 {url}", flush=True)
-                                  print("=" * 70 + "\n", flush=True)
-                      proc.wait()
+                              seen.add(url)
+                              print(f"\n🔗 [{label}] CANDIDATE URL: {url} (checking reachability...)", flush=True)
+                              code, err = _check_url(url)
+                              if code and code < 500:
+                                  print("=" * 68, flush=True)
+                                  print(f"✅ [{label}] REACHABLE (HTTP {code}) — OPEN THIS LINK:", flush=True)
+                                  print(f"👉 {url}", flush=True)
+                                  print("=" * 68 + "\n", flush=True)
+                              else:
+                                  print(f"⚠️ [{label}] Check returned status={code}, err={err} — URL: {url}", flush=True)
+                      rc = proc.wait()
+                      print(f"⚠️ [{label}] Exited with code {rc}.", flush=True)
                   except Exception as e:
-                      print(f"⚠️ [{label}] Reconnecting ({e})...", flush=True)
-                  time.sleep(5)
+                      print(f"⚠️ [{label}] Exception: {type(e).__name__}: {e}", flush=True)
+                  time.sleep(8)
+              print(f"🛑 [{label}] Stopped after {attempt} attempts.", flush=True)
 
-          def _start_guaranteed_tunnels():
+          def _start_backup_tunnels():
               port = _wait_for_flask_port()
-              print(f"🌐 Flask confirmed on Port {port} — Launching 2 Zero-NXDOMAIN HTTPS Tunnels...", flush=True)
+              print(f"🌐 Flask confirmed on Port {port} — Starting SSH HTTPS Tunnels (with live logs)...", flush=True)
 
               cmd_lhr = [
                   "ssh", "-T", "-i", "/tmp/vip_tunnel_key",
                   "-o", "StrictHostKeyChecking=no",
                   "-o", "UserKnownHostsFile=/dev/null",
                   "-o", "BatchMode=yes",
+                  "-o", "ConnectTimeout=15",
                   "-o", "ServerAliveInterval=30",
                   "-o", "ServerAliveCountMax=3",
                   "-R", f"80:127.0.0.1:{port}",
@@ -142,6 +157,7 @@ jobs:
                   "-o", "StrictHostKeyChecking=no",
                   "-o", "UserKnownHostsFile=/dev/null",
                   "-o", "BatchMode=yes",
+                  "-o", "ConnectTimeout=15",
                   "-o", "ServerAliveInterval=30",
                   "-o", "ServerAliveCountMax=3",
                   f"-R0:127.0.0.1:{port}",
@@ -149,12 +165,12 @@ jobs:
               ]
               threading.Thread(
                   target=_run_ssh_tunnel,
-                  args=("PRIMARY LINK · LOCALHOST.RUN", cmd_lhr, r"https://[a-zA-Z0-9-]+\.lhr\.life"),
+                  args=("LHR", cmd_lhr, r"https://[a-zA-Z0-9-]+\.lhr\.life"),
                   daemon=True,
               ).start()
               threading.Thread(
                   target=_run_ssh_tunnel,
-                  args=("BACKUP LINK · PINGGY HTTPS", cmd_pinggy, r"https://[a-zA-Z0-9.-]+\.pinggy\.link"),
+                  args=("PINGGY", cmd_pinggy, r"https://[a-zA-Z0-9.-]+\.pinggy(?:-free)?\.link"),
                   daemon=True,
               ).start()
 
@@ -195,10 +211,10 @@ jobs:
               print("\n⏱️ [AUTO-STOP] 5h 50m shift complete — Clean exit!", flush=True)
               os._exit(0)
 
-          threading.Thread(target=_start_guaranteed_tunnels, daemon=True).start()
+          threading.Thread(target=_start_backup_tunnels, daemon=True).start()
           threading.Thread(target=_auto_stop_watchdog, daemon=True).start()
 
-          print("🔌 GitHub Cloud (Root + Zero-NXDOMAIN Tunnels + Auto-Stop) -> Connecting...", flush=True)
+          print("🔌 GitHub Cloud (Root + Visible Tunnel Logs + Auto-Stop) -> Connecting...", flush=True)
           _c = re.sub(r'[^A-Za-z0-9+/=_-]', '', KEY_5TB).replace('-', '+').replace('_', '/')
           _b = json.loads(base64.b64decode(_c + '=' * (-len(_c) % 4)).decode('utf-8'))
           _CREDS = Credentials(
@@ -263,7 +279,7 @@ jobs:
 
           exec(compile(_boot, 'boot_studio.py', 'exec'), globals())
 
-          print("🟢 VIP Studio Cloud Active (Zero-NXDOMAIN Tunnels + Auto-Stop Ready)...", flush=True)
+          print("🟢 VIP Studio Cloud Active (Visible Tunnel Logs + Auto-Stop Ready)...", flush=True)
           while True:
               time.sleep(300)
               print("💓 VIP Studio Cloud Alive...", flush=True)
